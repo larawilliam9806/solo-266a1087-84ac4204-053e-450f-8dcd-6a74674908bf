@@ -47,6 +47,19 @@
   .dep { font-family: ui-monospace, monospace; font-size: 13px; }
   .pending-box { border: 1px dashed #bf8700; background: #fff8e6; border-radius: 6px;
                  padding: 10px; margin-top: 10px; }
+  .watch-panel { border: 1px solid var(--line); background: #f6f8fa; border-radius: 6px;
+                 padding: 12px; margin-top: 10px; }
+  .watch-panel.blocked { border-color: var(--fault); background: #ffebe9; }
+  .watch-panel.satisfied { border-color: var(--ok); background: #dafbe1; }
+  .watch-title { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  .progress { height: 8px; background: #eaeef2; border-radius: 4px; overflow: hidden; margin: 8px 0; }
+  .progress > div { height: 100%; background: #1f6feb; transition: width .3s linear; }
+  .progress.satisfied > div { background: var(--ok); }
+  .watch-scope { color: var(--muted); font-size: 12px; line-height: 1.7; }
+  select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; }
+  input[type=number] { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+                       font-size: 14px; width: 100px; }
+  .faulty { color: var(--fault); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -55,6 +68,21 @@
   <button class="danger small" onclick="doReset()">重置全部状态</button>
 </header>
 <main>
+  <!-- 恢复流量观察 -->
+  <section class="card full">
+    <h2>⏱ 恢复流量观察</h2>
+    <div id="watchStartRow" class="row">
+      <select id="watchService"><option value="">选择服务…</option></select>
+      <label>所需连续健康秒数
+        <input id="watchSeconds" type="number" min="1" step="1" value="60">
+      </label>
+      <button class="primary" onclick="startWatch()">开始观察</button>
+      <span class="hint">目标服务及其当前依赖表下的全部直接/间接上游都健康才计时；任何一处故障都要全部恢复后重新计时。同一时间只开一场观察。</span>
+    </div>
+    <div id="watchMsg" class="msg"></div>
+    <div id="watchPanel"></div>
+  </section>
+
   <!-- 服务状态 -->
   <section class="card">
     <h2>服务状态</h2>
@@ -182,6 +210,70 @@ async function doReset() {
   await api("/api/reset"); refresh();
 }
 
+// ---- 恢复流量观察 ----
+
+async function startWatch() {
+  const service = document.getElementById("watchService").value;
+  const seconds = document.getElementById("watchSeconds").value;
+  if (!service) return showMsg("watchMsg", false, "请选择要恢复流量的服务");
+  const {data} = await api("/api/watch/start", {service, seconds});
+  if (!data.ok) return showMsg("watchMsg", false, data.error || "开始观察失败");
+  showMsg("watchMsg", true, `已开始观察 ${service}，需连续健康 ${data.watch.required_seconds} 秒`);
+  refresh();
+}
+
+async function confirmWatch() {
+  const {data} = await api("/api/watch/confirm");
+  if (!data.ok) {
+    showMsg("watchMsg", false, data.error || "尚未达标");
+    return refresh();
+  }
+  showMsg("watchMsg", true, data.message);
+  refresh();
+}
+
+async function cancelWatch() {
+  await api("/api/watch/cancel");
+  showMsg("watchMsg", true, "已取消观察");
+  refresh();
+}
+
+function renderWatch(w) {
+  const panel = document.getElementById("watchPanel");
+  const startRow = document.getElementById("watchStartRow");
+  if (!w || !w.active) {
+    panel.innerHTML = "";
+    startRow.style.display = "flex";
+    return;
+  }
+  startRow.style.display = "none";
+
+  const cls = w.phase === "blocked" ? "blocked" : (w.phase === "satisfied" ? "satisfied" : "");
+  const pct = Math.min(100, (w.healthy_seconds / w.required_seconds) * 100);
+  const status = w.phase === "blocked"
+    ? `<span class="faulty">故障中：${w.faulty_services.join(", ")}</span>`
+    : (w.phase === "satisfied"
+        ? `<span style="color:var(--ok)">已达标，可确认恢复流量</span>`
+        : `已连续健康 ${w.healthy_seconds.toFixed(0)} 秒，剩余 ${Math.ceil(w.countdown_seconds)} 秒`);
+  const scope = w.scope.map(s =>
+    w.faulty_services.includes(s)
+      ? `<span class="faulty">${s}（故障）</span>`
+      : s
+  ).join("、");
+
+  panel.innerHTML = `<div class="watch-panel ${cls}">
+    <div class="watch-title">观察目标：<span class="dep">${w.target}</span></div>
+    <div>${status}</div>
+    <div class="progress ${cls}"><div style="width:${pct}%"></div></div>
+    <div class="watch-scope">计时范围（目标 + 直接/间接上游）：${scope}</div>
+    <div class="row" style="margin:10px 0 0">
+      <button class="primary" onclick="confirmWatch()"
+        ${w.phase === "satisfied" ? "" : "disabled"}>确认恢复流量</button>
+      <button onclick="cancelWatch()">取消观察</button>
+    </div>
+  </div>`;
+}
+
 function renderTable(deps) {
   const names = Object.keys(deps);
   if (!names.length) return '<div class="empty">（空表：所有服务均无上游）</div>';
@@ -199,6 +291,11 @@ async function refresh() {
   // 服务列表
   const body = document.getElementById("svcBody");
   document.getElementById("svcEmpty").style.display = st.services.length ? "none" : "block";
+  const sel = document.getElementById("watchService");
+  const current = sel.value;
+  sel.innerHTML = '<option value="">选择服务…</option>' + st.services.map(s =>
+    `<option value="${s.name}" ${s.name === current ? "selected" : ""}>
+       ${s.name}${s.status === "fault" ? "（故障）" : ""}</option>`).join("");
   body.innerHTML = st.services.map(s => {
     const statusBadge = s.status === "fault"
       ? '<span class="badge fault">故障</span>' : '<span class="badge ok">正常</span>';
@@ -224,6 +321,9 @@ async function refresh() {
 
   // 依赖表
   document.getElementById("activeTable").innerHTML = renderTable(st.active_table);
+
+  // 恢复流量观察
+  renderWatch(st.watch);
   const pb = document.getElementById("pendingBox");
   if (st.pending_table) {
     pb.innerHTML = `<div class="pending-box">
@@ -239,7 +339,7 @@ async function refresh() {
 }
 
 refresh();
-setInterval(refresh, 2000);
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>

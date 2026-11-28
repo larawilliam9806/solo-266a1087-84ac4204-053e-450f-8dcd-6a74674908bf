@@ -16,13 +16,28 @@
    校验与待确认期间，告警仍按原表处理。
 4. 确认换表时，按整份新表 + 当时的故障状态决定补发哪些通知；
    若换表失败（如确认时发现环），沿用原表，且本次换表不得留下任何通知。
+
+恢复流量观察（watch）：
+5. 同一时间只允许一场观察；值班员选中服务并给出所需连续健康秒数后开始观察。
+   计时范围是"目标服务 + 当前启用依赖表下它的全部直接/间接上游"。
+6. 范围内任一服务出故障（包括两次页面刷新之间的短故障），立即打断计时；
+   故障状态不会因为"已经过去了"而自愈，必须上报恢复后才可能重新计时。
+   全部恢复后，若这次故障在开始观察之前就已存在，则等本轮故障全部恢复后再开始计时；
+   若故障发生在计时过程中，则全部恢复的时刻立即重新开始计时。
+7. 页面刷新不会重置计时；只有范围内服务的故障/恢复事件会维护计时状态。
+8. 换表：新表下目标的上游集合不变则沿用计时；集合变化则按新范围从头观察。
+9. 确认恢复流量时由服务端按确认那一刻的状态判定：达标则结束观察，
+   未达标则观察继续。观察可提前取消。
+10. 故障/恢复上报不会为观察额外遍历依赖图：观察在启动/换表时算好范围，
+    上报时只按范围成员做 O(1) 查找，再对范围做一次线性扫描维护计数。
 """
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 STATUS_OK = "ok"
 STATUS_FAULT = "fault"
@@ -151,6 +166,134 @@ def parse_table_text(text: str) -> dict[str, set[str]]:
 
 
 # ---------------------------------------------------------------------------
+# 恢复流量观察
+# ---------------------------------------------------------------------------
+
+def upstream_closure(service: str, table: dict[str, set[str]]) -> set[str]:
+    """目标服务在给定依赖表下的全部直接/间接上游（不含目标自身）。"""
+    seen: set[str] = set()
+    stack = list(table.get(service, ()))
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(table.get(node, ()))
+    return seen
+
+
+@dataclass
+class RecoveryWatch:
+    """一场恢复流量观察。
+
+    scope: 计时范围（目标 + 全部直接/间接上游）。
+    dirty: 范围内尚未恢复的故障服务。计时只在 dirty 为空时进行。
+    since: 最近一次"范围内全部健康"的起点（monotonic 秒）。
+    deadline: since + required。
+    计时期间任何范围成员出故障都立即入 dirty，因此不依赖页面刷新的采样，
+    两次刷新之间发生又恢复的短故障同样会打断计时。
+
+    本类不是线程安全的，所有方法均须在 AlertCenter 的锁内调用。
+    """
+
+    target: str
+    required: float
+    scope: frozenset[str]
+    started_at: float
+    since: float
+    deadline: float
+    dirty: set[str] = field(default_factory=set)
+
+    # ---- 只读展示 ----
+
+    def _fmt(self, seconds: float) -> str:
+        if abs(seconds - round(seconds)) < 1e-9:
+            return str(int(round(seconds)))
+        return f"{seconds:.1f}"
+
+    def has_active_fault(self) -> bool:
+        return bool(self.dirty)
+
+    def healthy_for(self, now: float) -> float:
+        """本轮已连续健康的秒数；存在未恢复故障时为 0。"""
+        if self.dirty:
+            return 0.0
+        return max(0.0, now - self.since)
+
+    def remaining(self, now: float) -> float:
+        if self.dirty:
+            return float(self.required)
+        return max(0.0, self.deadline - now)
+
+    def is_satisfied(self, now: float) -> bool:
+        return not self.dirty and now >= self.deadline
+
+    def view(self, now: float) -> dict:
+        dirty = sorted(self.dirty)
+        if dirty:
+            phase = "blocked"
+            text = (
+                f"故障中：{', '.join(dirty)}；全部恢复后需重新连续健康 "
+                f"{self._fmt(self.required)} 秒"
+            )
+        else:
+            phase = "satisfied" if self.is_satisfied(now) else "counting"
+            text = (
+                f"已连续健康 {self._fmt(self.healthy_for(now))} 秒，"
+                f"剩余 {self._fmt(self.remaining(now))} 秒"
+            )
+        return {
+            "active": True,
+            "target": self.target,
+            "required_seconds": self.required,
+            "scope": sorted(self.scope),
+            "healthy_services": sorted(self.scope - self.dirty),
+            "faulty_services": dirty,
+            "phase": phase,
+            "countdown_seconds": round(self.remaining(now), 3),
+            "healthy_seconds": round(self.healthy_for(now), 3),
+            "satisfied": self.is_satisfied(now),
+            "message": text,
+            "started_at": self.started_at,
+        }
+
+    # ---- 状态维护 ----
+
+    def on_fault(self, service: str) -> None:
+        # 计时期间出故障：从事件发生那一刻起停止计时
+        self.dirty.add(service)
+
+    def on_recovery(self, service: str) -> None:
+        self.dirty.discard(service)
+        if not self.dirty:
+            # 计时过程中出过故障，则全部恢复的时刻即重新计时的起点
+            self.since = time.monotonic()
+            self.deadline = self.since + self.required
+
+    def reset(self, scope: set[str], faulty: set[str], now: float) -> None:
+        """换表后按新范围从头观察；换表前就已存在的故障不阻止计时开始，
+        但需待其本轮恢复（恢复得越晚，连续健康时间自然越短）。"""
+        self.scope = frozenset(scope)
+        self.dirty = set(faulty)
+        self.started_at = now
+        self.since = now
+        self.deadline = now + self.required
+
+
+def _parse_required_seconds(value) -> float | None:
+    """把用户输入的"连续健康秒数"规范化为正数；非法返回 None。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+# ---------------------------------------------------------------------------
 # 通知与告警中心
 # ---------------------------------------------------------------------------
 
@@ -177,6 +320,7 @@ class AlertCenter:
             self.pending_table: dict[str, set[str]] | None = None
             self.notified: set[str] = set()
             self.inbox: list[Notification] = []
+            self.watch: RecoveryWatch | None = None
             self._next_id = 1
 
     # ---- 内部工具（调用方须持锁） ----
@@ -195,6 +339,22 @@ class AlertCenter:
                 bad.add(node)
             stack.extend(table.get(node, ()))
         return bad
+
+    def _watch_scope(self, target: str, table: dict[str, set[str]]) -> set[str]:
+        """观察计时范围：目标自身 + 全部直接/间接上游。仅在启动/换表时调用。"""
+        return {target} | upstream_closure(target, table)
+
+    def _watch_on_fault(self, service: str) -> None:
+        """故障上报时维护观察（不遍历依赖图，仅做范围成员判断）。"""
+        watch = self.watch
+        if watch is not None and service in watch.scope:
+            watch.on_fault(service)
+
+    def _watch_on_recovery(self, service: str) -> None:
+        """恢复上报时维护观察（不遍历依赖图，仅做范围成员判断）。"""
+        watch = self.watch
+        if watch is not None and service in watch.scope:
+            watch.on_recovery(service)
 
     def _notify(self, service: str, reason: str) -> Notification | None:
         """发送通知；同一故障episode内已通知过则跳过。"""
@@ -232,6 +392,7 @@ class AlertCenter:
             return {"ok": False, "error": "服务名不能为空"}
         with self._lock:
             self.status[service] = STATUS_FAULT
+            self._watch_on_fault(service)
             bad = sorted(self._fault_upstreams(service, self.active_table))
             if bad:
                 # 有故障上游 -> 暂缓通知
@@ -247,6 +408,7 @@ class AlertCenter:
             self.status[service] = STATUS_OK
             # 故障episode结束，下次故障可重新通知
             self.notified.discard(service)
+            self._watch_on_recovery(service)
             # 上游恢复后，为仍在故障且已无故障上游的服务补发
             sent = self._catch_up(self.active_table, REASON_UPSTREAM_RECOVERED)
             return {"ok": True, "recovered": service, "catch_up": sent}
@@ -303,13 +465,107 @@ class AlertCenter:
             for svc in candidate:
                 self.status.setdefault(svc, STATUS_OK)
             sent = [svc for svc in targets if self._notify(svc, REASON_TABLE_SWITCH)]
-            return {"ok": True, "message": "新依赖表已启用", "catch_up": sent}
+            watch_reset = self._watch_on_table_switch()
+            result = {"ok": True, "message": "新依赖表已启用", "catch_up": sent}
+            if watch_reset:
+                result["watch_reset"] = True
+            return result
+
+    def _watch_on_table_switch(self) -> bool:
+        """换表后维护观察。调用方须持锁且已切换到新表。
+
+        新表下目标的上游集合与观察范围一致则沿用计时；
+        集合变化则按新范围从头观察。返回是否重置了观察。
+        """
+        watch = self.watch
+        if watch is None:
+            return False
+        scope = self._watch_scope(watch.target, self.active_table)
+        if scope == watch.scope:
+            return False
+        now = time.monotonic()
+        faulty = {svc for svc in scope if self.status.get(svc, STATUS_OK) == STATUS_FAULT}
+        watch.reset(scope, faulty, now)
+        return True
 
     def discard_pending_table(self) -> dict:
         with self._lock:
             had = self.pending_table is not None
             self.pending_table = None
             return {"ok": True, "discarded": had}
+
+    # ---- 恢复流量观察 ----
+
+    def start_watch(self, service: str, required_seconds) -> dict:
+        """开始观察某个服务的恢复流量。同一时间只允许一场观察。
+
+        计时范围为目标 + 当前启用依赖表下它的全部直接/间接上游。
+        """
+        service = (service or "").strip()
+        if not service:
+            return {"ok": False, "error": "请选择要恢复流量的服务"}
+        required = _parse_required_seconds(required_seconds)
+        if required is None:
+            return {"ok": False, "error": "所需连续健康秒数必须是大于 0 的数字"}
+        with self._lock:
+            if self.watch is not None:
+                return {
+                    "ok": False,
+                    "error": f"已有进行中的观察（{self.watch.target}），请先取消",
+                    "watch": self.watch.view(time.monotonic()),
+                }
+            now = time.monotonic()
+            scope = self._watch_scope(service, self.active_table)
+            self.status.setdefault(service, STATUS_OK)
+            faulty = {svc for svc in scope if self.status.get(svc, STATUS_OK) == STATUS_FAULT}
+            self.watch = RecoveryWatch(
+                target=service,
+                required=required,
+                scope=frozenset(scope),
+                started_at=now,
+                since=now,
+                deadline=now + required,
+                dirty=faulty,
+            )
+            return {"ok": True, "watch": self.watch.view(now)}
+
+    def watch_status(self) -> dict:
+        """当前观察快照（页面轮询刷新不会改变计时状态）。"""
+        with self._lock:
+            if self.watch is None:
+                return {"active": False}
+            return self.watch.view(time.monotonic())
+
+    def confirm_watch(self) -> dict:
+        """确认恢复流量。服务端按确认这一刻的状态判定：
+        达标则结束观察，未达标则观察继续。"""
+        with self._lock:
+            if self.watch is None:
+                return {"ok": False, "error": "当前没有进行中的观察"}
+            now = time.monotonic()
+            if not self.watch.is_satisfied(now):
+                return {
+                    "ok": False,
+                    "error": "尚未达标，观察继续",
+                    "watch": self.watch.view(now),
+                }
+            watch = self.watch
+            self.watch = None
+            return {
+                "ok": True,
+                "message": f"服务 {watch.target} 已连续健康达标，恢复流量",
+                "target": watch.target,
+                "healthy_seconds": round(watch.healthy_for(now), 3),
+                "scope": sorted(watch.scope),
+                "watch": {"active": False},
+            }
+
+    def cancel_watch(self) -> dict:
+        with self._lock:
+            had = self.watch is not None
+            target = self.watch.target if had else None
+            self.watch = None
+            return {"ok": True, "cancelled": had, "target": target, "watch": {"active": False}}
 
     # ---- 收件箱与状态快照 ----
 
@@ -342,4 +598,9 @@ class AlertCenter:
                     else None
                 ),
                 "inbox": [asdict(n) for n in reversed(self.inbox)],
+                "watch": (
+                    self.watch.view(time.monotonic())
+                    if self.watch is not None
+                    else {"active": False}
+                ),
             }

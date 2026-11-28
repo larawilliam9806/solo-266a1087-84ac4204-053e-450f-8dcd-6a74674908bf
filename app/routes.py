@@ -64,6 +64,31 @@ def clear_inbox():
     return jsonify(_center().clear_inbox())
 
 
+# ---- 恢复流量观察 ----
+
+@bp.post("/api/watch/start")
+def start_watch():
+    body = _json_body()
+    result = _center().start_watch(body.get("service", ""), body.get("seconds"))
+    return jsonify(result), 200 if result.get("ok") else 400
+
+
+@bp.get("/api/watch")
+def watch_status():
+    return jsonify(_center().watch_status())
+
+
+@bp.post("/api/watch/confirm")
+def confirm_watch():
+    result = _center().confirm_watch()
+    return jsonify(result), 200 if result.get("ok") else 409
+
+
+@bp.post("/api/watch/cancel")
+def cancel_watch():
+    return jsonify(_center().cancel_watch())
+
+
 @bp.post("/api/reset")
 def reset():
     _center().reset()
